@@ -76,6 +76,11 @@ class PartitionTransactionCache:
         # them.
         self._deleted: dict[str, set[bytes]] = defaultdict(set)
         self._empty = True
+        # Lower bound for the next TTL sweep over the expiry index, set by
+        # ``RocksDBStorePartition.sweep_expired_into_cache()`` at prepare time
+        # and applied by ``write()`` only if this cache is committed (an
+        # aborted transaction discards it with the cache).
+        self._ttl_sweep_resume: Optional[bytes] = None
 
     def get(
         self,

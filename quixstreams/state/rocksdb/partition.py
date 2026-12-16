@@ -369,6 +369,14 @@ class RocksDBStorePartition(StorePartition):
         # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
         self._sweep_time_limit: Optional[float] = None
         self._sweep_time_limit_forced = False
+        # Lower bound for the next TTL sweep over ``__ttl_index__``. Every index
+        # entry below it is known gone from the committed store, so a sweep
+        # seeks there instead of re-walking the point tombstones at the head of
+        # the index (an empty sweep otherwise pays O(deleted entries) per flush
+        # until RocksDB compacts them). In-memory only: it resets on open, and a
+        # write that adds an index entry below it lowers it again
+        # (:meth:`_commit_sweep_resume`).
+        self._ttl_sweep_resume_from: bytes = b""
         # Uniform expiry for the pre-existing records of a POPULATED legacy
         # store when TTL is enabled on it. ``None`` lets the triggering
         # ``state.set(..., ttl=...)`` write derive an implicit window from its
@@ -4243,11 +4251,14 @@ class RocksDBStorePartition(StorePartition):
             # above — main-CF evictions also produced as changelog tombstones —
             # so no sweep runs here. ``staged_*`` tracking above stays for this
             # OFF path.
-            self._run_sweep(
+            sweep_resume = self._run_sweep(
                 batch=batch,
                 staged_default_keys=staged_default_keys,
                 staged_ttl_index_keys=staged_ttl_index_keys,
             )
+        else:
+            # ON path: the prepare-time sweep left its resume bound on the cache.
+            sweep_resume = cache._ttl_sweep_resume  # noqa: SLF001
 
         # Save the latest changelog topic offset to know where to recover from
         # It may be None if changelog topics are disabled
@@ -4269,6 +4280,12 @@ class RocksDBStorePartition(StorePartition):
             # Memoised AFTER the write, never before: an exception from
             # ``_write`` must leave this False so the next flush re-asserts.
             self._ttl_flag_persisted = True
+            # Same for the sweep's resume bound: only a committed set of
+            # deletes makes the drained range skippable.
+            self._commit_sweep_resume(
+                candidate=sweep_resume,
+                staged_index_keys=staged_ttl_index_keys,
+            )
 
     # ------------------------------------------------------------------
     # TTL flip / probe helpers (used by the transaction at flush time).
@@ -4482,6 +4499,9 @@ class RocksDBStorePartition(StorePartition):
         # Pre-create the index + stamped-ledger CFs so the per-chunk batch never
         # races a CF creation.
         self.get_or_create_column_family(TTL_INDEX_CF_NAME)
+        # Re-stamping can add index entries below the sweep resume bound between
+        # two chunks (see _ttl_sweep_resume_from): start the bound over.
+        self._ttl_sweep_resume_from = b""
         stamped_ledger = self.get_or_create_column_family(TTL_BACKFILL_STAMPED_CF_NAME)
         default_cf = self.get_or_create_column_family("default")
         default_handle = self.get_column_family_handle("default")
@@ -5069,12 +5089,66 @@ class RocksDBStorePartition(StorePartition):
             stopped_by,
         )
 
+    @staticmethod
+    def _sweep_resume_bound(
+        resume_from: bytes,
+        first_kept: Optional[bytes],
+        last_drained: Optional[bytes],
+        stopped_by: str,
+        upper_bound: Optional[bytes],
+    ) -> bytes:
+        """
+        Lower bound for the next sweep after one that started at
+        ``resume_from``.
+
+        - ``first_kept``: the first index entry the sweep left in place (a live
+          entry, or one staged by the same flush) - the next seek must land on
+          it.
+        - budget or time limit: the sweep drained everything it visited, so it
+          resumes at the last drained key (a tombstone by then, so the seek
+          skips it).
+        - exhausted below the cutoff: the whole range is drained, resume at the
+          scan's ``upper_bound``.
+        """
+        if first_kept is not None:
+            candidate = first_kept
+        elif stopped_by != "none":
+            candidate = last_drained if last_drained is not None else resume_from
+        elif upper_bound is not None:
+            candidate = upper_bound
+        else:
+            candidate = last_drained if last_drained is not None else resume_from
+        return max(resume_from, candidate)
+
+    def _commit_sweep_resume(
+        self,
+        candidate: Optional[bytes],
+        staged_index_keys: "set[bytes] | frozenset[bytes]",
+    ) -> None:
+        """
+        Advance :attr:`_ttl_sweep_resume_from` after a sweep's deletes were
+        committed.
+
+        ``candidate`` is where the sweep stopped (see
+        :meth:`_sweep_resume_bound`). Index entries staged by the same flush
+        are written on top of the drained range, so the bound may not move
+        past the smallest of them; an entry below the current bound (a late
+        write with an earlier expiry, or a key refreshed with a shorter TTL)
+        lowers it instead.
+        """
+        resumed = self._ttl_sweep_resume_from
+        if candidate is not None:
+            resumed = max(resumed, candidate)
+        for index_key in staged_index_keys:
+            resumed = min(resumed, index_key)
+        self._ttl_sweep_resume_from = resumed
+
     def _run_sweep(
         self,
         batch: WriteBatch,
         staged_default_keys: "set[bytes] | None" = None,
         staged_ttl_index_keys: "set[bytes] | None" = None,
-    ) -> None:
+    ) -> Optional[bytes]:
         """
         Bounded-budget sweep over the secondary expiry index.
 
@@ -5088,6 +5162,10 @@ class RocksDBStorePartition(StorePartition):
         ``staged_ttl_index_keys`` are the TTL-index entries written in this
         batch. If a fresh write reuses the same expiry stamp as the stale index
         entry being swept, deleting that index key would orphan the fresh value.
+
+        :return: Where the next sweep may resume (see
+            :meth:`_sweep_resume_bound`), or ``None`` when no sweep ran. The
+            caller applies it only after the batch is committed.
         """
         staged_default: "set[bytes] | frozenset[bytes]" = (
             staged_default_keys or frozenset()
@@ -5097,17 +5175,17 @@ class RocksDBStorePartition(StorePartition):
         )
         if self._high_water_ms is None:
             # Cold start: no event-time established yet — skip the sweep.
-            return
+            return None
         if self._adopt_provisional:
             # Provisional-adoption sweep guard: while a COLD-heuristic adoption
             # is provisional (uncorroborated), the sweep is a complete no-op so
             # no misidentified (or past-dated) adopted original is ever deleted
             # before an operator can roll back. Lifted on corroboration.
-            return
+            return None
 
         budget = self._max_evictions_per_flush
         if budget <= 0:
-            return
+            return None
 
         now_ms = self._high_water_ms
         index_cf = self.get_or_create_column_family(TTL_INDEX_CF_NAME)
@@ -5115,9 +5193,17 @@ class RocksDBStorePartition(StorePartition):
         index_handle = self.get_column_family_handle(TTL_INDEX_CF_NAME)
         main_handle = self.get_column_family_handle("default")
 
-        def delete_index_if_not_staged(index_key: bytes) -> None:
-            if index_key not in staged_ttl_index:
+        first_kept: Optional[bytes] = None
+        last_drained: Optional[bytes] = None
+
+        def drain_index(index_key: bytes) -> None:
+            nonlocal first_kept, last_drained
+            if index_key in staged_ttl_index:
+                if first_kept is None:
+                    first_kept = index_key
+            else:
                 batch.delete(index_key, index_handle)
+                last_drained = index_key
 
         # Bound the iterator at the cutoff stamp to skip future expiries
         # without paying for the iterator step. Build the cutoff prefix as
@@ -5131,11 +5217,12 @@ class RocksDBStorePartition(StorePartition):
         evicted = 0
         visited = 0
         stopped_by = "none"
+        resume_from = self._ttl_sweep_resume_from
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=b"", read_opt=read_opt),
+            index_cf.items(from_key=resume_from, read_opt=read_opt),
         )
         # The budget counts every index-entry VISIT (ghost or genuine), not
         # just evictions, so a store dense with refresh-minted ghost index entries
@@ -5152,13 +5239,14 @@ class RocksDBStorePartition(StorePartition):
             try:
                 idx_expires_at, user_key = decode_index_key(index_key)
             except ValueError:
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 visited += 1
                 continue
 
             if idx_expires_at > now_ms:
                 # Sorted by expiry — the rest is in the future (no point-get, so
                 # it is not counted against the visit budget).
+                first_kept = index_key
                 break
             visited += 1
 
@@ -5166,7 +5254,7 @@ class RocksDBStorePartition(StorePartition):
             if main_value is None:
                 # Ghost: user deleted the main entry but the index still
                 # points at it. GC the orphaned index entry.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
 
             # Decode through the SAME strict validator as the live read path
@@ -5181,7 +5269,7 @@ class RocksDBStorePartition(StorePartition):
                 # Not a plausible stamp (too short, raw legacy value, zero, or
                 # out-of-range): the read path returns it raw as never-expires, so
                 # the sweep must NOT delete it. Drop only the orphan index pointer.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
             main_expires_at, _ = decoded_main
             # DOUBLE-STAMPED values are judged on their
@@ -5199,21 +5287,28 @@ class RocksDBStorePartition(StorePartition):
             if main_expires_at == SENTINEL_NEVER:
                 # Ghost: key was overwritten by a plain ``state.set`` and
                 # is now permanent. Drop the stale index pointer only.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
 
             if main_expires_at == idx_expires_at and user_key not in staged_default:
                 batch.delete(user_key, main_handle)
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 evicted += 1
             else:
                 # Ghost: key was overwritten with a fresh expiry stamp — either
                 # already committed, or re-written in this same batch (in which
                 # case the committed read above is stale). Drop only the stale
                 # index pointer; deleting the key would clobber the fresh write.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
 
         self._log_sweep("evicted", evicted, visited, started_at, stopped_by, now_ms)
+        return self._sweep_resume_bound(
+            resume_from=resume_from,
+            first_kept=first_kept,
+            last_drained=last_drained,
+            stopped_by=stopped_by,
+            upper_bound=upper_bound,
+        )
 
     def sweep_expired_into_cache(
         self,
@@ -5267,9 +5362,17 @@ class RocksDBStorePartition(StorePartition):
         index_cf = self.get_or_create_column_family(TTL_INDEX_CF_NAME)
         main_cf = self.get_or_create_column_family("default")
 
-        def delete_index_if_not_staged(index_key: bytes) -> None:
-            if index_key not in staged_ttl_index_keys:
+        first_kept: Optional[bytes] = None
+        last_drained: Optional[bytes] = None
+
+        def drain_index(index_key: bytes) -> None:
+            nonlocal first_kept, last_drained
+            if index_key in staged_ttl_index_keys:
+                if first_kept is None:
+                    first_kept = index_key
+            else:
                 cache.delete(index_key, prefix=b"", cf_name=TTL_INDEX_CF_NAME)
+                last_drained = index_key
 
         upper_bound = int_to_bytes(now_ms + 1) if now_ms < (2**64 - 1) else None
         read_opt = ReadOptions()
@@ -5279,11 +5382,12 @@ class RocksDBStorePartition(StorePartition):
         evicted = 0
         visited = 0
         stopped_by = "none"
+        resume_from = self._ttl_sweep_resume_from
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=b"", read_opt=read_opt),
+            index_cf.items(from_key=resume_from, read_opt=read_opt),
         )
         # Budget counts every index-entry visit (ghost or genuine), bounding
         # main-CF point-gets to <= budget per sweep (parity with _run_sweep).
@@ -5298,33 +5402,34 @@ class RocksDBStorePartition(StorePartition):
             try:
                 idx_expires_at, user_key = decode_index_key(index_key)
             except ValueError:
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 visited += 1
                 continue
 
             if idx_expires_at > now_ms:
                 # Sorted by expiry — the rest is in the future (no point-get, so
                 # it is not counted against the visit budget).
+                first_kept = index_key
                 break
             visited += 1
 
             main_value = main_cf.get(user_key, default=None)
             if main_value is None:
                 # Ghost: main entry gone but index still points at it.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
 
             decoded_main = _safe_decode_stamp(cast(bytes, main_value))
             if decoded_main is None:
                 # Not a plausible stamp: read path treats it as never-expires, so
                 # never evict — drop only the orphan index pointer.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
             main_expires_at, _ = decoded_main
 
             if main_expires_at == SENTINEL_NEVER:
                 # Ghost: overwritten by a plain set → permanent. Drop the pointer.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 continue
 
             if (
@@ -5334,15 +5439,24 @@ class RocksDBStorePartition(StorePartition):
                 # Genuine eviction: tombstone the main key (changelog + local) and
                 # GC its index entry.
                 cache.delete(user_key, prefix=b"", cf_name="default")
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
                 evicted += 1
             else:
                 # Ghost: overwritten with a fresh stamp (already committed or
                 # re-written this flush). Drop only the stale index pointer;
                 # deleting the key would clobber the fresh write.
-                delete_index_if_not_staged(index_key)
+                drain_index(index_key)
 
         self._log_sweep("tombstoned", evicted, visited, started_at, stopped_by, now_ms)
+        # Carried on the cache itself: applied by ``write()`` only when this
+        # very cache is committed, so an aborted checkpoint keeps the bound.
+        cache._ttl_sweep_resume = self._sweep_resume_bound(  # noqa: SLF001
+            resume_from=resume_from,
+            first_kept=first_kept,
+            last_drained=last_drained,
+            stopped_by=stopped_by,
+            upper_bound=upper_bound,
+        )
 
     def _enforce_format_version(self) -> None:
         """
